@@ -1,9 +1,15 @@
 import React, { useState } from 'react';
+import {
+  browserLocalPersistence,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+} from 'firebase/auth';
 import { AlertCircle, Eye, EyeOff, Lock, Mail } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { auth, authPersistenceReady, googleProvider } from '../lib/firebase';
+import warehouseBackdrop from '../assets/images/warehouse_backdrop_1796268853522.jpg';
 
 interface AuthScreenProps {
-  onAuthenticated: () => void;
   externalError?: string | null;
 }
 
@@ -88,7 +94,45 @@ function GoogleLogo() {
   );
 }
 
-export function AuthScreen({ onAuthenticated, externalError }: AuthScreenProps) {
+function mapFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code: unknown }).code)
+      : '';
+  const message = err instanceof Error ? err.message : String(err);
+
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Correo electrónico o contraseña incorrectos.';
+    case 'auth/invalid-email':
+      return 'El formato del correo electrónico no es válido.';
+    case 'auth/user-disabled':
+      return 'Esta cuenta ha sido deshabilitada.';
+    case 'auth/too-many-requests':
+      return 'Demasiados intentos fallidos. Intenta nuevamente en unos minutos.';
+    case 'auth/popup-closed-by-user':
+      return 'Se cerró la ventana de inicio de sesión con Google antes de completar el acceso.';
+    case 'auth/cancelled-popup-request':
+      return 'Se canceló la solicitud anterior de inicio de sesión. Toca "Ingresar con Google" una sola vez.';
+    case 'auth/popup-blocked':
+      return 'Tu navegador bloqueó la ventana emergente de Google. Por favor, habilita las ventanas emergentes (pop-ups) en tu navegador e intenta nuevamente, o ingresa con tu correo electrónico y contraseña.';
+    case 'auth/missing-initial-state':
+      return 'El navegador bloqueó el almacenamiento temporal necesario para Google. Habilita las ventanas emergentes y cookies, o ingresa con tu correo electrónico y contraseña.';
+    case 'auth/unauthorized-domain':
+      return `El dominio actual (${window.location.hostname}) no está autorizado en Firebase Console > Authentication > Settings > Authorized domains.`;
+    case 'auth/operation-not-allowed':
+      return 'Este método de acceso no está habilitado en Firebase Console > Authentication > Sign-in method.';
+    default:
+      if (message.toLowerCase().includes('missing initial state')) {
+        return 'El navegador bloqueó el almacenamiento temporal necesario para Google. Habilita las ventanas emergentes y cookies, o ingresa con tu correo electrónico y contraseña.';
+      }
+      return message || 'Error al iniciar sesión con Firebase.';
+  }
+}
+
+export function AuthScreen({ externalError }: AuthScreenProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -98,65 +142,45 @@ export function AuthScreen({ onAuthenticated, externalError }: AuthScreenProps) 
 
   const displayError = errorMsg || externalError || null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supabase) return;
-
     setErrorMsg(null);
     setLoading(true);
 
     try {
-      const { error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
-      });
-      if (error) {
-        throw error;
-      }
-      onAuthenticated();
+      await authPersistenceReady;
+      await setPersistence(auth, browserLocalPersistence);
+      await signInWithEmailAndPassword(auth, email.trim(), password);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al iniciar sesión.';
-      if (msg.toLowerCase().includes('invalid login credentials')) {
-        setErrorMsg('Correo electrónico o contraseña incorrectos.');
-      } else if (msg.toLowerCase().includes('email not confirmed')) {
-        setErrorMsg('El correo electrónico aún no ha sido confirmado.');
-      } else {
-        setErrorMsg(msg);
-      }
+      setErrorMsg(mapFirebaseAuthError(err));
     } finally {
       setLoading(false);
     }
   };
 
   const handleGoogleSignIn = async () => {
-    if (!supabase) return;
     setErrorMsg(null);
     setGoogleLoading(true);
 
     try {
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo: window.location.origin,
-        },
-      });
-      if (error) throw error;
+      await authPersistenceReady;
+      await setPersistence(auth, browserLocalPersistence);
+      await signInWithPopup(auth, googleProvider);
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.';
-      setErrorMsg(msg);
+      setErrorMsg(mapFirebaseAuthError(err));
+    } finally {
       setGoogleLoading(false);
     }
   };
 
   return (
-    <div className="relative min-h-screen bg-[#041322] text-slate-100 flex items-center justify-center p-4 overflow-hidden">
+    <div className="relative min-h-[100dvh] bg-[#041322] text-slate-100 flex items-center justify-center p-3.5 sm:p-4 overflow-hidden">
       {/* Fotografía de almacén industrial desenfocada de fondo */}
       <img
-        src="/src/assets/images/warehouse_backdrop_1796268853522.jpg"
+        src={warehouseBackdrop}
         alt=""
         aria-hidden="true"
-        referrerPolicy="no-referrer"
+        decoding="async"
         className="pointer-events-none absolute inset-0 w-full h-full object-cover blur-[5px] scale-105 opacity-70"
       />
 
@@ -171,9 +195,9 @@ export function AuthScreen({ onAuthenticated, externalError }: AuthScreenProps) 
       />
 
       {/* Tarjeta central translúcida (Glassmorphism) con borde delgado celeste brillante */}
-      <div className="relative w-full max-w-[440px] rounded-2xl bg-[#0A1F33]/65 backdrop-blur-xl border border-sky-400/50 shadow-[0_16px_56px_rgba(2,132,199,0.24)] px-7 py-8">
+      <div className="relative w-full max-w-[440px] rounded-2xl bg-[#0A1F33]/70 backdrop-blur-xl border border-sky-400/50 shadow-[0_16px_56px_rgba(2,132,199,0.24)] px-5 py-6 sm:px-7 sm:py-8">
         {/* Parte superior izquierda: Escudo metálico/azul LT + texto "Ltorres app System" en 2 líneas */}
-        <div className="flex items-center gap-3.5 mb-6">
+        <div className="flex items-center gap-3.5 mb-5">
           <MetallicShieldLT />
           <div className="flex flex-col leading-tight">
             <span className="text-base font-bold tracking-tight text-white">
@@ -186,18 +210,19 @@ export function AuthScreen({ onAuthenticated, externalError }: AuthScreenProps) 
         </div>
 
         {/* Título y subtítulo */}
-        <div className="mb-6">
-          <h1 className="text-2xl font-extrabold tracking-tight text-white text-balance">
+        <div className="mb-5">
+          <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white text-balance">
             Emisión de Actas de Devolución
           </h1>
-          <p className="mt-2 text-xs text-slate-300 leading-relaxed">
-            Acceso privado exclusivo para personal autorizado. Solicite su cuenta a la administradora.
+          <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
+            Acceso privado exclusivo para personal autorizado. Ingresa con el correo y contraseña asignados por la administradora.
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        {/* Acceso Principal: Correo electrónico y Contraseña */}
+        <form onSubmit={handleEmailSubmit} className="flex flex-col gap-3.5">
           {displayError && (
-            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-red-950/70 border border-red-400/45 text-red-200 text-xs">
+            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-red-950/75 border border-red-400/45 text-red-200 text-xs">
               <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
               <span>{displayError}</span>
             </div>
@@ -215,10 +240,11 @@ export function AuthScreen({ onAuthenticated, externalError }: AuthScreenProps) 
                 type="email"
                 required
                 autoComplete="email"
+                inputMode="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="usuario@empresa.com"
-                className="w-full pl-10 pr-3.5 py-2.5 text-sm text-white placeholder:text-slate-400 bg-[#061524]/75 border border-sky-400/75 shadow-[0_0_14px_rgba(56,189,248,0.22)] rounded-lg focus:outline-none focus:border-sky-300 focus:ring-2 focus:ring-sky-400/35 transition-all"
+                className="w-full pl-10 pr-3.5 py-2.5 text-base sm:text-sm text-white placeholder:text-slate-400 bg-[#061524]/75 border border-sky-400/75 shadow-[0_0_14px_rgba(56,189,248,0.22)] rounded-lg focus:outline-none focus:border-sky-300 focus:ring-2 focus:ring-sky-400/35 transition-all"
               />
             </div>
           </div>
@@ -238,7 +264,7 @@ export function AuthScreen({ onAuthenticated, externalError }: AuthScreenProps) 
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full pl-10 pr-10 py-2.5 text-sm text-white placeholder:text-slate-400 bg-[#061524]/70 border border-slate-400/35 rounded-lg focus:outline-none focus:border-sky-400/75 focus:ring-2 focus:ring-sky-400/20 transition-all"
+                className="w-full pl-10 pr-10 py-2.5 text-base sm:text-sm text-white placeholder:text-slate-400 bg-[#061524]/70 border border-slate-400/35 rounded-lg focus:outline-none focus:border-sky-400/75 focus:ring-2 focus:ring-sky-400/20 transition-all"
               />
               <button
                 type="button"
@@ -251,35 +277,34 @@ export function AuthScreen({ onAuthenticated, externalError }: AuthScreenProps) 
             </div>
           </div>
 
-          {/* Botón principal azul marino oscuro con borde brillante celeste */}
+          {/* Botón principal */}
           <button
             type="submit"
             disabled={loading || googleLoading}
-            className="mt-1 w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-bold text-white bg-[#062447] hover:bg-[#0A315E] disabled:opacity-60 rounded-lg border border-sky-400/70 shadow-[0_0_20px_rgba(56,189,248,0.28)] transition-all cursor-pointer"
+            className="mt-1 w-full inline-flex items-center justify-center gap-2 py-3 px-4 text-sm font-bold text-white bg-[#005599] hover:bg-[#0066B3] disabled:opacity-60 rounded-lg border border-sky-400/80 shadow-[0_0_22px_rgba(56,189,248,0.3)] transition-all cursor-pointer"
           >
-            {loading ? 'Verificando acceso...' : 'Iniciar sesión con Correo'}
+            {loading ? 'Ingresando al sistema...' : 'Ingresar al Sistema'}
           </button>
         </form>
 
-        {/* Separador horizontal "o continuar con" */}
-        <div className="my-5 flex items-center gap-3">
-          <div className="h-px flex-1 bg-slate-400/25" />
-          <span className="text-[11px] font-medium text-slate-300/85 whitespace-nowrap">
-            o continuar con
+        {/* Opción secundaria: Ingresar con Google */}
+        <div className="mt-5 pt-4 border-t border-slate-400/20 flex flex-col gap-2">
+          <span className="text-[11px] font-medium text-center text-slate-400">
+            Opción alternativa de acceso
           </span>
-          <div className="h-px flex-1 bg-slate-400/25" />
+          <button
+            type="button"
+            onClick={handleGoogleSignIn}
+            disabled={loading || googleLoading}
+            className="w-full inline-flex items-center justify-center gap-2 py-2 px-3.5 text-xs font-semibold text-slate-200 bg-white/10 hover:bg-white/15 disabled:opacity-60 rounded-lg border border-slate-400/30 transition-all cursor-pointer"
+          >
+            <GoogleLogo />
+            {googleLoading ? 'Conectando con Google...' : 'Ingresar con Google'}
+          </button>
+          <p className="text-[11px] text-center text-sky-200/80">
+            Recomendado abrir en Chrome o Safari si usas celular
+          </p>
         </div>
-
-        {/* Botón inferior plateado metálico con logo de Google */}
-        <button
-          type="button"
-          onClick={handleGoogleSignIn}
-          disabled={loading || googleLoading}
-          className="w-full inline-flex items-center justify-center gap-2.5 py-2.5 px-4 text-sm font-bold text-slate-900 bg-gradient-to-b from-slate-100 via-slate-200 to-slate-300 hover:from-white hover:via-slate-100 hover:to-slate-200 disabled:opacity-60 rounded-lg border border-white/80 shadow-[0_4px_14px_rgba(0,0,0,0.3)] transition-all cursor-pointer"
-        >
-          <GoogleLogo />
-          {googleLoading ? 'Conectando con Google...' : 'Ingresar con Google'}
-        </button>
       </div>
     </div>
   );

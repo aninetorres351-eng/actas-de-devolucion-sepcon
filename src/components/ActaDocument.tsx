@@ -8,9 +8,9 @@ import {
   FileSpreadsheet,
   FileText,
   ImagePlus,
+  Link2,
   Loader2,
   Lock,
-  Pencil,
   Plus,
   Printer,
   Save,
@@ -21,12 +21,30 @@ import {
 } from 'lucide-react';
 import {
   type ActaDevolucion,
+  type ActaEnlace,
   type ActaFoto,
   type ActaItem,
   type ActaPdf,
+  ALMACEN_DESTINO_OPTIONS,
+  COST_CENTER_OPTIONS,
+  type CostCenterKey,
   createEmptyItem,
+  getCostCenterOption,
+  resolveCostCenterKey,
 } from '../types/acta';
-import { isSupabaseConfigured, STORAGE_BUCKET, supabase } from '../lib/supabase';
+import {
+  dataUrlToBlobUrl,
+  deleteActaAttachmentFromFirestore,
+  fetchSingleAdjuntoDataUrl,
+  formatBytes,
+  hydrateActaAttachments,
+  isValidExternalUrl,
+  MAX_PDF_BYTES,
+  PDF_TOO_LARGE_MESSAGE,
+  saveActaAttachmentToFirestore,
+  triggerAttachmentDownload,
+} from '../lib/attachmentHelpers';
+import { exportActaPagesToPdf } from '../lib/pdfExport';
 import { PluspetrolLogo, SepconLogo } from './CorporateLogos';
 import { SignatureBlock } from './SignaturePad';
 import { BulkImportModal } from './BulkImportModal';
@@ -37,24 +55,13 @@ interface ActaDocumentProps {
   onChange: (next: ActaDevolucion) => void;
   onSave: () => Promise<void>;
   onNewActa: () => void;
+  getNextRegistro?: (costCenterKey: CostCenterKey) => string;
+  onRegistroManualEdit?: () => void;
+  onCostCenterAutoNumber?: () => void;
   onBackToHistory?: () => void;
   readOnly?: boolean;
   saving: boolean;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
-}
-
-function sanitizeFileName(name: string): string {
-  return name
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-zA-Z0-9._-]/g, '_');
-}
-
-function formatBytes(bytes?: number): string {
-  if (!bytes) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function ActaDocument({
@@ -62,6 +69,9 @@ export function ActaDocument({
   onChange,
   onSave,
   onNewActa,
+  getNextRegistro,
+  onRegistroManualEdit,
+  onCostCenterAutoNumber,
   onBackToHistory,
   readOnly = false,
   saving,
@@ -70,17 +80,48 @@ export function ActaDocument({
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
 
+  const pdfCaptureRef = useRef<HTMLDivElement | null>(null);
+
   const [uploadingPhotos, setUploadingPhotos] = useState(false);
   const [uploadingPdfs, setUploadingPdfs] = useState(false);
+  const [pdfLimitNotice, setPdfLimitNotice] = useState<string | null>(null);
   const [previewPhoto, setPreviewPhoto] = useState<ActaFoto | null>(null);
+  const [previewPdf, setPreviewPdf] = useState<{ name: string; blobUrl: string; isBlob: boolean } | null>(null);
   const [showBulkModal, setShowBulkModal] = useState(false);
-  const [previewPaginated, setPreviewPaginated] = useState(false);
+  const [showPdfPreviewModal, setShowPdfPreviewModal] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfCaptureActa, setPdfCaptureActa] = useState<ActaDevolucion | null>(null);
+  const [linkTitle, setLinkTitle] = useState('');
+  const [linkUrl, setLinkUrl] = useState('');
 
   const totalPrintPages = Math.max(1, Math.ceil(acta.items.length / 10));
+  const selectedCostCenterKey = resolveCostCenterKey(acta);
 
   const updateField = <K extends keyof ActaDevolucion>(key: K, value: ActaDevolucion[K]) => {
     if (readOnly) return;
     onChange({ ...acta, [key]: value });
+  };
+
+  const handleCostCenterChange = (nextKey: CostCenterKey) => {
+    if (readOnly) return;
+    const opt = getCostCenterOption(nextKey);
+    const shouldAutoNumber = !acta.created_at && Boolean(getNextRegistro);
+    const nextRegistro =
+      shouldAutoNumber && getNextRegistro
+        ? getNextRegistro(opt.key)
+        : acta.numero_registro;
+
+    if (shouldAutoNumber) {
+      onCostCenterAutoNumber?.();
+    }
+
+    onChange({
+      ...acta,
+      cc: opt.cc,
+      cc_descripcion: opt.proyecto,
+      proyecto: opt.proyecto,
+      numero_registro: nextRegistro,
+    });
   };
 
   const updateItem = (id: string, field: keyof ActaItem, value: string | number) => {
@@ -139,43 +180,9 @@ export function ActaDocument({
     );
   };
 
-  const uploadFileToSupabase = async (
-    file: File,
-    folder: 'fotos' | 'pdfs'
-  ): Promise<{ url: string; path?: string }> => {
-    if (isSupabaseConfigured && supabase) {
-      const safeReg = sanitizeFileName(acta.numero_registro || 'SIN-REG');
-      const safeName = sanitizeFileName(file.name);
-      const storagePath = `${folder}/${safeReg}_${Date.now()}_${Math.random()
-        .toString(36)
-        .slice(2, 7)}_${safeName}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from(STORAGE_BUCKET)
-        .upload(storagePath, file, {
-          cacheControl: '3600',
-          upsert: false,
-          contentType: file.type || undefined,
-        });
-
-      if (uploadError) {
-        throw uploadError;
-      }
-
-      const { data: publicData } = supabase.storage
-        .from(STORAGE_BUCKET)
-        .getPublicUrl(storagePath);
-
-      return { url: publicData.publicUrl, path: storagePath };
-    }
-
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('No se pudo leer el archivo localmente.'));
-      reader.readAsDataURL(file);
-    });
-    return { url: dataUrl };
+  const ensureActaId = (): string => {
+    if (acta.id) return acta.id;
+    return crypto.randomUUID();
   };
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -183,28 +190,34 @@ export function ActaDocument({
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
+    const targetActaId = ensureActaId();
     setUploadingPhotos(true);
     try {
       const uploaded: ActaFoto[] = [];
       for (const file of files) {
-        const res = await uploadFileToSupabase(file, 'fotos');
+        const res = await saveActaAttachmentToFirestore(targetActaId, file, 'foto');
         uploaded.push({
-          id: crypto.randomUUID(),
-          name: file.name,
+          id: res.id,
+          name: res.name,
           url: res.url,
-          path: res.path,
+          size: res.size,
+          type: res.type,
+          uploadedAt: res.uploadedAt,
+          storageMode: res.storageMode,
         });
       }
-      onChange({ ...acta, fotos: [...acta.fotos, ...uploaded] });
+      onChange({
+        ...acta,
+        id: targetActaId,
+        fotos: [...acta.fotos, ...uploaded],
+      });
       onNotify(
         'success',
-        isSupabaseConfigured
-          ? `${uploaded.length} fotografía(s) subida(s) a Supabase Storage.`
-          : `${uploaded.length} fotografía(s) cargada(s) en vista previa local.`
+        `${uploaded.length} fotografía(s) comprimida(s) (< 120 KB) y guardada(s) en Cloud Firestore.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al subir fotografías.';
-      onNotify('error', `Error subiendo fotos: ${msg}`);
+      const msg = err instanceof Error ? err.message : 'Error al procesar fotografías.';
+      onNotify('error', `Error guardando fotos: ${msg}`);
     } finally {
       setUploadingPhotos(false);
       if (photoInputRef.current) photoInputRef.current.value = '';
@@ -213,9 +226,7 @@ export function ActaDocument({
 
   const handleRemovePhoto = async (photo: ActaFoto) => {
     if (readOnly) return;
-    if (isSupabaseConfigured && supabase && photo.path) {
-      await supabase.storage.from(STORAGE_BUCKET).remove([photo.path]);
-    }
+    await deleteActaAttachmentFromFirestore(acta.id, photo.id);
     onChange({
       ...acta,
       fotos: acta.fotos.filter((f) => f.id !== photo.id),
@@ -227,30 +238,48 @@ export function ActaDocument({
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
+    setPdfLimitNotice(null);
+    const oversized = files.filter((f) => f.size > MAX_PDF_BYTES);
+    const validFiles = files.filter((f) => f.size <= MAX_PDF_BYTES);
+
+    if (oversized.length > 0) {
+      setPdfLimitNotice(PDF_TOO_LARGE_MESSAGE);
+      onNotify('error', PDF_TOO_LARGE_MESSAGE);
+    }
+
+    if (validFiles.length === 0) {
+      if (pdfInputRef.current) pdfInputRef.current.value = '';
+      return;
+    }
+
+    const targetActaId = ensureActaId();
     setUploadingPdfs(true);
     try {
       const uploaded: ActaPdf[] = [];
-      for (const file of files) {
-        const res = await uploadFileToSupabase(file, 'pdfs');
+      for (const file of validFiles) {
+        const res = await saveActaAttachmentToFirestore(targetActaId, file, 'pdf');
         uploaded.push({
-          id: crypto.randomUUID(),
-          name: file.name,
+          id: res.id,
+          name: res.name,
           url: res.url,
-          path: res.path,
-          size: file.size,
-          uploadedAt: new Date().toISOString(),
+          size: res.size,
+          type: res.type,
+          uploadedAt: res.uploadedAt,
+          storageMode: res.storageMode,
         });
       }
-      onChange({ ...acta, pdfs: [...acta.pdfs, ...uploaded] });
+      onChange({
+        ...acta,
+        id: targetActaId,
+        pdfs: [...acta.pdfs, ...uploaded],
+      });
       onNotify(
         'success',
-        isSupabaseConfigured
-          ? `${uploaded.length} PDF(s) subido(s) al bucket "${STORAGE_BUCKET}".`
-          : `${uploaded.length} PDF(s) adjuntado(s) en vista previa local.`
+        `${uploaded.length} PDF(s) guardado(s) en Cloud Firestore.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al subir PDF.';
-      onNotify('error', `Error subiendo PDF: ${msg}`);
+      const msg = err instanceof Error ? err.message : 'Error al guardar PDF.';
+      onNotify('error', msg);
     } finally {
       setUploadingPdfs(false);
       if (pdfInputRef.current) pdfInputRef.current.value = '';
@@ -259,16 +288,160 @@ export function ActaDocument({
 
   const handleRemovePdf = async (pdf: ActaPdf) => {
     if (readOnly) return;
-    if (isSupabaseConfigured && supabase && pdf.path) {
-      await supabase.storage.from(STORAGE_BUCKET).remove([pdf.path]);
-    }
+    await deleteActaAttachmentFromFirestore(acta.id, pdf.id);
     onChange({
       ...acta,
       pdfs: acta.pdfs.filter((p) => p.id !== pdf.id),
     });
   };
 
-  const handlePrint = () => {
+  const resolvePdfUrl = async (pdf: ActaPdf): Promise<string | null> => {
+    if (pdf.url) return pdf.url;
+    if (!acta.id) return null;
+    const loaded = await fetchSingleAdjuntoDataUrl(acta.id, pdf.id);
+    if (loaded) {
+      onChange({
+        ...acta,
+        pdfs: acta.pdfs.map((p) => (p.id === pdf.id ? { ...p, url: loaded } : p)),
+      });
+    }
+    return loaded;
+  };
+
+  const handleOpenPdfPreview = async (pdf: ActaPdf) => {
+    try {
+      const resolved = await resolvePdfUrl(pdf);
+      if (!resolved) {
+        onNotify('error', 'No se encontró el contenido del PDF en Firestore.');
+        return;
+      }
+      const isData = resolved.startsWith('data:');
+      const blobUrl = isData ? dataUrlToBlobUrl(resolved) : resolved;
+      setPreviewPdf({ name: pdf.name, blobUrl, isBlob: isData });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo abrir el PDF.';
+      onNotify('error', msg);
+    }
+  };
+
+  const handleDownloadPdf = async (pdf: ActaPdf) => {
+    try {
+      const resolved = await resolvePdfUrl(pdf);
+      if (!resolved) {
+        onNotify('error', 'No se encontró el contenido del PDF en Firestore.');
+        return;
+      }
+      triggerAttachmentDownload(resolved, pdf.name);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo descargar el PDF.';
+      onNotify('error', msg);
+    }
+  };
+
+  const closePdfPreview = () => {
+    if (previewPdf?.isBlob) {
+      URL.revokeObjectURL(previewPdf.blobUrl);
+    }
+    setPreviewPdf(null);
+  };
+
+  const handleAddExternalLink = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (readOnly) return;
+    const cleanUrl = linkUrl.trim();
+    if (!isValidExternalUrl(cleanUrl)) {
+      onNotify('error', 'Ingrese una URL válida que comience con https:// o http://');
+      return;
+    }
+    const newLink: ActaEnlace = {
+      id: crypto.randomUUID(),
+      title: linkTitle.trim() || 'Expediente / Enlace externo',
+      url: cleanUrl,
+      addedAt: new Date().toISOString(),
+    };
+    onChange({
+      ...acta,
+      enlaces: [...(acta.enlaces || []), newLink],
+    });
+    setLinkTitle('');
+    setLinkUrl('');
+    onNotify('success', 'Enlace externo agregado al acta.');
+  };
+
+  const handleRemoveExternalLink = (id: string) => {
+    if (readOnly) return;
+    onChange({
+      ...acta,
+      enlaces: (acta.enlaces || []).filter((l) => l.id !== id),
+    });
+  };
+
+  const handleDirectDownloadPdf = async () => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      const hydrated = await hydrateActaAttachments(acta);
+      setPdfCaptureActa(hydrated);
+
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      });
+
+      if (!pdfCaptureRef.current) {
+        throw new Error('No se pudo preparar la captura del documento PDF.');
+      }
+
+      const result = await exportActaPagesToPdf(
+        pdfCaptureRef.current,
+        hydrated.numero_registro,
+        hydrated.pdfs
+      );
+
+      if (result.mergedPdfs > 0) {
+        onNotify(
+          'success',
+          `PDF completo descargado: ${result.fileName} (Acta + ${result.mergedPdfs} documento(s) PDF, ${result.mergedPages} pág. adjunta(s)).`
+        );
+      } else {
+        onNotify('success', `PDF generado y descargado: ${result.fileName}`);
+      }
+
+      if (result.skippedPdfs.length > 0) {
+        onNotify(
+          'info',
+          `No se pudieron fusionar algunos PDFs protegidos: ${result.skippedPdfs.join(', ')}`
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo generar el archivo PDF.';
+      onNotify('error', msg);
+    } finally {
+      setPdfCaptureActa(null);
+      setExportingPdf(false);
+    }
+  };
+
+  const handleOpenPreviewModal = async () => {
+    setShowPdfPreviewModal(true);
+    try {
+      const hydrated = await hydrateActaAttachments(acta);
+      if (hydrated !== acta) {
+        onChange(hydrated);
+      }
+    } catch {
+      // Ya reportado por handleFirestoreError
+    }
+  };
+
+  const handleBrowserPrint = () => {
+    const isStandaloneTab = typeof window !== 'undefined' && window.self === window.top;
+    if (!isStandaloneTab) {
+      onNotify(
+        'info',
+        'La impresión desde el navegador solo está disponible si abres la app en una pestaña independiente. Usa "Descargar PDF Ahora" para descargar tu PDF al instante.'
+      );
+      return;
+    }
     window.print();
   };
 
@@ -330,32 +503,25 @@ export function ActaDocument({
 
           <button
             type="button"
-            onClick={() => setPreviewPaginated((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-              previewPaginated
-                ? 'bg-[#0066B3] text-white border-[#0066B3]'
-                : 'bg-white text-[#003366] hover:bg-[#EBF3FA] border-[#0066B3]/35'
-            }`}
+            onClick={handleOpenPreviewModal}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border rounded-md transition-colors cursor-pointer whitespace-nowrap bg-white text-[#003366] hover:bg-[#EBF3FA] border-[#0066B3]/35"
           >
-            {previewPaginated ? (
-              <Pencil className="w-3.5 h-3.5" />
-            ) : (
-              <Eye className="w-3.5 h-3.5 text-[#0066B3]" />
-            )}
-            {previewPaginated
-              ? readOnly
-                ? 'Vista Completa'
-                : 'Volver a Edición'
-              : `Vista Previa PDF (${totalPrintPages} pág.)`}
+            <Eye className="w-3.5 h-3.5 text-[#0066B3]" />
+            Vista Previa PDF ({totalPrintPages} pág.)
           </button>
 
           <button
             type="button"
-            onClick={handlePrint}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#002244] bg-white hover:bg-slate-50 border border-[#003366]/30 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+            onClick={handleDirectDownloadPdf}
+            disabled={exportingPdf}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#002244] bg-white hover:bg-slate-50 border border-[#003366]/30 disabled:opacity-60 rounded-md transition-colors cursor-pointer whitespace-nowrap"
           >
-            <Printer className="w-3.5 h-3.5 text-[#0066B3]" />
-            Imprimir / Guardar PDF
+            {exportingPdf ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0066B3]" />
+            ) : (
+              <Download className="w-3.5 h-3.5 text-[#0066B3]" />
+            )}
+            {exportingPdf ? 'Generando PDF...' : 'Imprimir / Guardar PDF'}
           </button>
 
           {!readOnly && (
@@ -376,9 +542,8 @@ export function ActaDocument({
         </div>
       </div>
 
-      {/* MODO DOCUMENTO EN PANTALLA (Oculto al imprimir o cuando Vista Previa Paginada está activa) */}
-      {!previewPaginated && (
-        <div className="no-print overflow-x-auto pb-2">
+      {/* MODO DOCUMENTO EN PANTALLA (Oculto al imprimir) */}
+      <div className="no-print overflow-x-auto pb-2">
           <div className="bg-white border border-[#003366]/20 shadow-sm rounded-md p-4 sm:p-5 min-w-[1060px] max-w-[1340px] mx-auto text-[#002244]">
             {/* 1. ENCABEZADO SUPERIOR */}
             <div className="grid grid-cols-12 items-start gap-2 pb-2">
@@ -508,7 +673,10 @@ export function ActaDocument({
                       type="text"
                       readOnly={readOnly}
                       value={acta.numero_registro}
-                      onChange={(e) => updateField('numero_registro', e.target.value.toUpperCase())}
+                      onChange={(e) => {
+                        onRegistroManualEdit?.();
+                        updateField('numero_registro', e.target.value.toUpperCase());
+                      }}
                       placeholder="AD0001"
                       className="w-full text-center font-extrabold text-[#B91C1C] text-[13px] tracking-wide uppercase font-mono tabular-nums bg-transparent border-b border-[#0066B3]/35 focus:border-[#003366] focus:outline-none"
                     />
@@ -516,18 +684,32 @@ export function ActaDocument({
                 </div>
 
                 <div className="grid grid-cols-12 items-center gap-2 pt-0.5">
-                  <label className="col-span-6 font-bold text-[#003366] uppercase text-[9.5px] text-right">
+                  <label
+                    htmlFor="acta-almacen-destino"
+                    className="col-span-6 font-bold text-[#003366] uppercase text-[9.5px] text-right"
+                  >
                     ALMACEN DESTINO
                   </label>
                   <div className="col-span-6">
-                    <input
-                      type="text"
-                      readOnly={readOnly}
+                    <select
+                      id="acta-almacen-destino"
+                      disabled={readOnly}
                       value={acta.almacen_destino}
-                      onChange={(e) => updateField('almacen_destino', e.target.value.toUpperCase())}
-                      placeholder="SEPCON MALVINAS"
-                      className="w-full font-bold text-[#002244] text-center uppercase text-[10.5px] bg-transparent border-b border-[#0066B3]/30 focus:border-[#003366] focus:outline-none py-0.5"
-                    />
+                      onChange={(e) => updateField('almacen_destino', e.target.value)}
+                      className="w-full font-bold text-[#002244] text-center uppercase text-[10px] bg-white/85 border border-[#0066B3]/30 rounded-xs focus:border-[#003366] focus:outline-none py-0.5 px-1 cursor-pointer disabled:opacity-80 disabled:cursor-default"
+                    >
+                      {!ALMACEN_DESTINO_OPTIONS.includes(
+                        acta.almacen_destino as (typeof ALMACEN_DESTINO_OPTIONS)[number]
+                      ) &&
+                        acta.almacen_destino && (
+                          <option value={acta.almacen_destino}>{acta.almacen_destino}</option>
+                        )}
+                      {ALMACEN_DESTINO_OPTIONS.map((almacen) => (
+                        <option key={almacen} value={almacen}>
+                          {almacen}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
               </div>
@@ -535,24 +717,26 @@ export function ActaDocument({
 
             {/* 3. BARRA CORPORATIVA DESTACADA */}
             <div className="bg-[#EBF3FA] border-y-2 border-[#0066B3] text-[#002244] px-2.5 py-2 my-1.5 grid grid-cols-12 gap-2 items-center text-[10px]">
-              <div className="col-span-4 flex items-center gap-1.5">
-                <span className="font-extrabold text-[#003366] shrink-0">CC</span>
-                <input
-                  type="text"
-                  readOnly={readOnly}
-                  value={acta.cc}
-                  onChange={(e) => updateField('cc', e.target.value)}
-                  placeholder="4500.04"
-                  className="w-16 font-bold font-mono tabular-nums text-[#002244] bg-white/70 px-1.5 py-0.5 rounded-xs border border-[#0066B3]/25 focus:border-[#003366] focus:outline-none shrink-0"
-                />
-                <input
-                  type="text"
-                  readOnly={readOnly}
-                  value={acta.cc_descripcion}
-                  onChange={(e) => updateField('cc_descripcion', e.target.value.toUpperCase())}
-                  placeholder="DESCRIPCIÓN CENTRO DE COSTO"
-                  className="flex-1 min-w-0 font-bold text-[#0066B3] text-[9px] uppercase bg-transparent border-b border-transparent focus:border-[#003366] focus:outline-none px-1 py-0.5"
-                />
+              <div className="col-span-4 flex items-center gap-1.5 min-w-0">
+                <label
+                  htmlFor="acta-cc-select"
+                  className="font-extrabold text-[#003366] shrink-0"
+                >
+                  CC
+                </label>
+                <select
+                  id="acta-cc-select"
+                  disabled={readOnly}
+                  value={selectedCostCenterKey}
+                  onChange={(e) => handleCostCenterChange(e.target.value as CostCenterKey)}
+                  className="flex-1 min-w-0 font-bold text-[#002244] bg-white/90 px-2 py-1 rounded-xs border border-[#0066B3]/35 focus:border-[#003366] focus:outline-none text-[9.5px] cursor-pointer disabled:opacity-80 disabled:cursor-default truncate"
+                >
+                  {COST_CENTER_OPTIONS.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="col-span-2 flex items-center gap-1.5">
@@ -915,21 +1099,29 @@ export function ActaDocument({
                       key={foto.id}
                       className="group relative border-2 border-[#003366]/70 bg-white p-1 aspect-[16/10] flex items-center justify-center overflow-hidden"
                     >
-                      <img
-                        src={foto.url}
-                        alt={foto.name}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
+                      {foto.url ? (
+                        <img
+                          src={foto.url}
+                          alt={foto.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center bg-slate-100 text-[10px] text-slate-500">
+                          Cargando imagen...
+                        </div>
+                      )}
                       <div className="absolute inset-0 bg-slate-900/0 group-hover:bg-slate-900/35 transition-colors flex items-center justify-center gap-2 opacity-0 group-hover:opacity-100">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewPhoto(foto)}
-                          className="p-1.5 rounded-full bg-white text-[#003366] shadow hover:bg-[#EBF3FA] cursor-pointer"
-                          title="Ampliar fotografía"
-                        >
-                          <ZoomIn className="w-4 h-4" />
-                        </button>
+                        {foto.url && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewPhoto(foto)}
+                            className="p-1.5 rounded-full bg-white text-[#003366] shadow hover:bg-[#EBF3FA] cursor-pointer"
+                            title="Ampliar fotografía"
+                          >
+                            <ZoomIn className="w-4 h-4" />
+                          </button>
+                        )}
                         {!readOnly && (
                           <button
                             type="button"
@@ -984,11 +1176,25 @@ export function ActaDocument({
                       ) : (
                         <Upload className="w-3.5 h-3.5 text-[#0066B3]" />
                       )}
-                      {uploadingPdfs ? 'Subiendo PDF...' : 'Adjuntar PDFs de Respaldo'}
+                      {uploadingPdfs ? 'Guardando PDF...' : 'Adjuntar PDFs (máx. 700 KB)'}
                     </button>
                   </div>
                 )}
               </div>
+
+              {pdfLimitNotice && (
+                <div className="mb-2.5 flex items-start justify-between gap-2 p-2.5 rounded bg-amber-50 border border-amber-300 text-xs text-amber-900">
+                  <span className="font-medium">{pdfLimitNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPdfLimitNotice(null)}
+                    className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
+                    aria-label="Cerrar aviso"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {acta.pdfs.length > 0 ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
@@ -1012,23 +1218,22 @@ export function ActaDocument({
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
-                        <a
-                          href={pdf.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="p-1.5 text-[#0066B3] hover:bg-[#EBF3FA] rounded"
-                          title="Abrir PDF"
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPdfPreview(pdf)}
+                          className="p-1.5 text-[#0066B3] hover:bg-[#EBF3FA] rounded cursor-pointer"
+                          title="Ver PDF"
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                        <a
-                          href={pdf.url}
-                          download={pdf.name}
-                          className="p-1.5 text-[#003366] hover:bg-[#EBF3FA] rounded"
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadPdf(pdf)}
+                          className="p-1.5 text-[#003366] hover:bg-[#EBF3FA] rounded cursor-pointer"
                           title="Descargar PDF"
                         >
                           <Download className="w-3.5 h-3.5" />
-                        </a>
+                        </button>
                         {!readOnly && (
                           <button
                             type="button"
@@ -1047,9 +1252,88 @@ export function ActaDocument({
                 <p className="text-[11px] text-slate-500">
                   {readOnly
                     ? 'Esta acta no tiene archivos PDF de respaldo adjuntos.'
-                    : 'Adjunte guías de remisión escaneadas, certificados o actas previas en formato PDF.'}
+                    : 'Adjunte guías de remisión escaneadas o certificados en PDF (hasta 700 KB). Para archivos más pesados, use Enlaces Externos abajo.'}
                 </p>
               )}
+
+              {/* Enlaces externos opcionales (Google Drive, etc.) */}
+              <div className="mt-3 pt-3 border-t border-[#0066B3]/20 flex flex-col gap-2">
+                <div className="flex items-center gap-2">
+                  <Link2 className="w-3.5 h-3.5 text-[#0066B3]" />
+                  <span className="text-[11px] font-bold text-[#003366] uppercase">
+                    Enlaces Externos Opcionales — Google Drive / Expedientes Pesados ({(acta.enlaces || []).length})
+                  </span>
+                </div>
+
+                {!readOnly && (
+                  <form onSubmit={handleAddExternalLink} className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={linkTitle}
+                      onChange={(e) => setLinkTitle(e.target.value)}
+                      placeholder="Nombre del enlace (ej. Expediente Drive)"
+                      className="flex-1 min-w-[180px] bg-white border border-[#0066B3]/30 rounded px-2.5 py-1.5 text-xs focus:outline-none focus:border-[#003366]"
+                    />
+                    <input
+                      type="url"
+                      required
+                      value={linkUrl}
+                      onChange={(e) => setLinkUrl(e.target.value)}
+                      placeholder="https://drive.google.com/..."
+                      className="flex-[2] min-w-[240px] bg-white border border-[#0066B3]/30 rounded px-2.5 py-1.5 text-xs focus:outline-none focus:border-[#003366]"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#0066B3] hover:bg-[#005599] rounded cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Agregar Enlace
+                    </button>
+                  </form>
+                )}
+
+                {(acta.enlaces || []).length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {(acta.enlaces || []).map((link) => (
+                      <div
+                        key={link.id}
+                        className="flex items-center justify-between gap-2 bg-white border border-[#0066B3]/25 rounded px-2.5 py-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Link2 className="w-3.5 h-3.5 text-[#0066B3] shrink-0" />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#003366] truncate">{link.title}</p>
+                            <p className="text-[10px] text-slate-500 truncate">{link.url}</p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isValidExternalUrl(link.url) && (
+                            <a
+                              href={link.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="p-1.5 text-[#0066B3] hover:bg-[#EBF3FA] rounded"
+                              title="Abrir enlace"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveExternalLink(link.id)}
+                              className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
+                              title="Quitar enlace"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* 8. BLOQUE INFERIOR DE FIRMAS EN 3 COLUMNAS */}
@@ -1096,12 +1380,119 @@ export function ActaDocument({
             </div>
           </div>
         </div>
+
+      {/* HOJAS PAGINADAS PARA IMPRESIÓN NATIVA SI SE ABRE EN PESTAÑA INDEPENDIENTE */}
+      <ActaPrintPages acta={acta} showOnScreen={false} />
+
+      {/* CONTENEDOR OFF-SCREEN DEDICADO PARA CAPTURA PDF LIMPIA EN FORMATO A4 (SIN BOTONES DE EDICIÓN) */}
+      {pdfCaptureActa && (
+        <div
+          ref={pdfCaptureRef}
+          aria-hidden="true"
+          className="no-print fixed -left-[12000px] top-0 w-[1120px] bg-white pointer-events-none"
+        >
+          <ActaPrintPages acta={pdfCaptureActa} showOnScreen forPdfCapture />
+        </div>
       )}
 
-      {/* HOJAS PAGINADAS (10 artículos por hoja A4 horizontal; visibles en impresión o en Vista Previa PDF) */}
-      <div className={previewPaginated ? 'overflow-x-auto pb-4' : ''}>
-        <ActaPrintPages acta={acta} showOnScreen={previewPaginated} />
-      </div>
+      {/* MODAL DE VISTA PREVIA PDF */}
+      {showPdfPreviewModal && (
+        <div
+          className="no-print fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-5"
+          onClick={() => setShowPdfPreviewModal(false)}
+        >
+          <div
+            className="bg-white rounded-lg shadow-2xl border border-[#003366]/25 w-full max-w-[1240px] h-[92vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-[#003366] text-white px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold uppercase tracking-wide truncate">
+                  Vista Previa PDF — Acta {acta.numero_registro || 'S/N'}
+                </h3>
+                <p className="text-[11px] text-[#EBF3FA]/80 tabular-nums">
+                  Formato oficial A4 horizontal ({totalPrintPages} hoja{totalPrintPages > 1 ? 's' : ''}) · Sin botones de edición
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleDirectDownloadPdf}
+                  disabled={exportingPdf}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#0066B3] hover:bg-[#0077CC] disabled:opacity-60 rounded transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {exportingPdf ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  {exportingPdf ? 'Generando PDF...' : 'Descargar PDF Ahora'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleBrowserPrint}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-white/15 hover:bg-white/25 border border-white/25 rounded transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Imprimir (Navegador)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowPdfPreviewModal(false)}
+                  className="p-1.5 text-white/80 hover:text-white cursor-pointer"
+                  aria-label="Cerrar vista previa"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {acta.pdfs.length > 0 && (
+              <div className="bg-[#EBF3FA] border-b border-[#0066B3]/25 px-4 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-bold text-[#003366] flex items-center gap-1.5 shrink-0">
+                  <FileText className="w-3.5 h-3.5 text-[#B91C1C]" />
+                  PDFs de Respaldo incluidos al descargar ({acta.pdfs.length}):
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {acta.pdfs.map((pdf) => (
+                    <div
+                      key={pdf.id}
+                      className="inline-flex items-center gap-1 bg-white border border-[#0066B3]/30 rounded px-2 py-1 text-[11px]"
+                    >
+                      <span className="font-semibold text-[#002244] max-w-[180px] truncate" title={pdf.name}>
+                        {pdf.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenPdfPreview(pdf)}
+                        className="p-0.5 text-[#0066B3] hover:bg-[#EBF3FA] rounded cursor-pointer"
+                        title="Abrir PDF"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadPdf(pdf)}
+                        className="p-0.5 text-[#003366] hover:bg-[#EBF3FA] rounded cursor-pointer"
+                        title="Descargar PDF individual"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-auto bg-slate-200/85 p-3 sm:p-6">
+              <ActaPrintPages acta={acta} showOnScreen />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Carga Masiva Excel / CSV */}
       {!readOnly && showBulkModal && (
@@ -1114,9 +1505,9 @@ export function ActaDocument({
       )}
 
       {/* Visor ampliado de fotografía */}
-      {previewPhoto && (
+      {previewPhoto && previewPhoto.url && (
         <div
-          className="no-print fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4"
+          className="no-print fixed inset-0 z-[60] bg-slate-950/80 flex items-center justify-center p-4"
           onClick={() => setPreviewPhoto(null)}
         >
           <div
@@ -1140,6 +1531,46 @@ export function ActaDocument({
             <p className="text-center text-xs font-medium text-[#002244] mt-2">
               {previewPhoto.name}
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* Visor de PDF */}
+      {previewPdf && previewPdf.blobUrl && (
+        <div
+          className="no-print fixed inset-0 z-[60] bg-slate-950/80 flex items-center justify-center p-3 sm:p-5"
+          onClick={closePdfPreview}
+        >
+          <div
+            className="bg-white rounded-lg shadow-2xl border border-[#003366]/25 w-full max-w-5xl h-[85vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-[#003366] text-white px-4 py-3 flex items-center justify-between gap-3">
+              <span className="text-xs font-bold truncate">{previewPdf.name}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={previewPdf.blobUrl}
+                  download={previewPdf.name}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#0066B3] hover:bg-[#0077CC] text-white rounded"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Descargar PDF
+                </a>
+                <button
+                  type="button"
+                  onClick={closePdfPreview}
+                  className="p-1.5 text-white/80 hover:text-white cursor-pointer"
+                  aria-label="Cerrar visor PDF"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <iframe
+              src={previewPdf.blobUrl}
+              title={previewPdf.name}
+              className="w-full flex-1 bg-slate-100"
+            />
           </div>
         </div>
       )}

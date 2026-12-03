@@ -1,37 +1,61 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createUserWithEmailAndPassword, signOut } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  onSnapshot,
+  orderBy,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
 import {
   AlertCircle,
   Check,
+  DatabaseBackup,
+  Download,
   Eye,
   EyeOff,
   Loader2,
   RefreshCw,
   ShieldCheck,
   Trash2,
+  Upload,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import {
-  createSecondaryAuthClient,
-  isSupabaseConfigured,
-  PERFILES_TABLE,
-  supabase,
-} from '../lib/supabase';
-import type { UserProfile, UserRole } from '../types/acta';
+  ACTAS_COLLECTION,
+  ADJUNTOS_SUBCOLLECTION,
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+  PERFILES_COLLECTION,
+  withSecondaryAuth,
+} from '../lib/firebase';
+import {
+  fetchActaAdjuntos,
+  stripBase64FromMetadata,
+} from '../lib/attachmentHelpers';
+import type { ActaAdjuntoDoc, ActaDevolucion, UserProfile, UserRole } from '../types/acta';
 
 interface UsuariosRolesProps {
   currentUserId?: string;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-const PREVIEW_USERS_STORAGE_KEY = 'sepcon_preview_users_v1';
-
 export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
   const [users, setUsers] = useState<UserProfile[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Formulario de creación de usuario
+  // Formulario de creación/autorización de usuario
   const [nombre, setNombre] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -42,145 +66,156 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const loadUsers = useCallback(async () => {
-    if (!isSupabaseConfigured || !supabase) {
-      try {
-        const raw = localStorage.getItem(PREVIEW_USERS_STORAGE_KEY);
-        if (raw) {
-          setUsers(JSON.parse(raw) as UserProfile[]);
-        } else {
-          const initial: UserProfile[] = [
-            {
-              id: 'preview-admin',
-              nombre: 'Administradora SEPCON',
-              email: 'admin@ltorres.app',
-              rol: 'admin',
-              created_at: new Date().toISOString(),
-            },
-          ];
-          localStorage.setItem(PREVIEW_USERS_STORAGE_KEY, JSON.stringify(initial));
-          setUsers(initial);
-        }
-      } catch {
-        setUsers([]);
-      }
-      return;
-    }
+  // Respaldo y Seguridad (Exportar / Restaurar JSON)
+  const backupInputRef = useRef<HTMLInputElement>(null);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [pendingBackup, setPendingBackup] = useState<{
+    fileName: string;
+    exportedAt?: string;
+    actas: ActaDevolucion[];
+    usuarios: UserProfile[];
+  } | null>(null);
 
+  const loadUsers = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const { data, error } = await supabase
-        .from(PERFILES_TABLE)
-        .select('*')
-        .order('created_at', { ascending: true });
-
-      if (error) throw error;
-      setUsers((data as UserProfile[]) || []);
+      const q = query(collection(db, PERFILES_COLLECTION), orderBy('created_at', 'asc'));
+      const snap = await getDocs(q);
+      const list: UserProfile[] = snap.docs.map((d) => ({
+        ...(d.data() as Omit<UserProfile, 'id'>),
+        id: d.id,
+      }));
+      setUsers(list);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'No se pudo cargar la lista de usuarios.';
-      setErrorMsg(msg);
+      try {
+        handleFirestoreError(err, OperationType.LIST, PERFILES_COLLECTION);
+      } catch (wrapped) {
+        setErrorMsg(
+          wrapped instanceof Error ? wrapped.message : 'Error cargando perfiles_usuarios.'
+        );
+      }
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadUsers();
-  }, [loadUsers]);
+    const q = query(collection(db, PERFILES_COLLECTION), orderBy('created_at', 'asc'));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const list: UserProfile[] = snapshot.docs.map((d) => ({
+          ...(d.data() as Omit<UserProfile, 'id'>),
+          id: d.id,
+        }));
+        setUsers(list);
+        setLoading(false);
+        setErrorMsg(null);
+      },
+      (err) => {
+        setLoading(false);
+        setErrorMsg(err.message || 'Sin permisos para leer perfiles_usuarios.');
+        handleFirestoreError(err, OperationType.LIST, PERFILES_COLLECTION);
+      }
+    );
+
+    return () => unsubscribe();
+  }, []);
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = nombre.trim();
 
-    if (!cleanName || !cleanEmail || password.length < 6) {
-      onNotify(
-        'error',
-        'Complete Nombre, Correo válido y una contraseña de al menos 6 caracteres.'
-      );
+    if (!cleanName || !cleanEmail) {
+      onNotify('error', 'Complete Nombre completo y Correo electrónico.');
+      return;
+    }
+
+    if (password && password.length < 6) {
+      onNotify('error', 'La contraseña inicial debe tener al menos 6 caracteres.');
       return;
     }
 
     setCreating(true);
     try {
-      if (isSupabaseConfigured && supabase) {
-        const secondaryClient = createSecondaryAuthClient();
-        if (!secondaryClient) {
-          throw new Error('No se pudo inicializar el cliente secundario de autenticación.');
-        }
-
-        const { data: signUpData, error: signUpError } = await secondaryClient.auth.signUp({
-          email: cleanEmail,
-          password,
-          options: {
-            data: {
-              nombre: cleanName,
-              rol,
-            },
-          },
-        });
-
-        if (signUpError) {
-          throw signUpError;
-        }
-
-        const newUserId = signUpData.user?.id;
-        if (!newUserId) {
-          throw new Error(
-            'Supabase no devolvió el ID del usuario creado. Verifica si el correo ya estaba registrado.'
-          );
-        }
-
-        const { error: profileError } = await supabase.from(PERFILES_TABLE).upsert(
-          {
-            id: newUserId,
-            nombre: cleanName,
-            email: cleanEmail,
-            rol,
-          },
-          { onConflict: 'id' }
-        );
-
-        if (profileError) {
-          throw profileError;
-        }
-
-        onNotify(
-          'success',
-          `Usuario "${cleanName}" (${cleanEmail}) creado con rol ${
-            rol === 'editor' ? 'Editor' : 'Solo Lectura'
-          }.`
-        );
-      } else {
-        const previewUser: UserProfile = {
-          id: crypto.randomUUID(),
-          nombre: cleanName,
-          email: cleanEmail,
-          rol,
-          created_at: new Date().toISOString(),
-        };
-        const updated = [...users, previewUser];
-        setUsers(updated);
-        localStorage.setItem(PREVIEW_USERS_STORAGE_KEY, JSON.stringify(updated));
-        onNotify(
-          'info',
-          `Usuario "${cleanName}" agregado en modo vista previa local.`
-        );
+      // Verificar si ya existe un perfil con ese correo en Firestore
+      const existingSnap = await getDocs(
+        query(collection(db, PERFILES_COLLECTION), where('email', '==', cleanEmail))
+      );
+      if (!existingSnap.empty) {
+        onNotify('error', `El correo ${cleanEmail} ya está registrado en el sistema.`);
+        setCreating(false);
+        return;
       }
+
+      let userId = cleanEmail;
+      let createdWithPassword = false;
+
+      if (password.trim().length >= 6) {
+        try {
+          userId = await withSecondaryAuth(async (secondaryAuth) => {
+            const cred = await createUserWithEmailAndPassword(
+              secondaryAuth,
+              cleanEmail,
+              password
+            );
+            const uid = cred.user.uid;
+            await signOut(secondaryAuth);
+            return uid;
+          });
+          createdWithPassword = true;
+        } catch (authErr: unknown) {
+          const code =
+            typeof authErr === 'object' && authErr !== null && 'code' in authErr
+              ? String((authErr as { code: unknown }).code)
+              : '';
+          if (code === 'auth/email-already-in-use') {
+            throw new Error('Este correo ya existe en Firebase Authentication.');
+          }
+          if (code === 'auth/operation-not-allowed') {
+            // Si Email/Password no está habilitado en Firebase Console, autorizar por Google
+            createdWithPassword = false;
+          } else {
+            throw authErr;
+          }
+        }
+      }
+
+      const profileDoc: UserProfile = {
+        id: userId,
+        nombre: cleanName,
+        email: cleanEmail,
+        rol,
+        created_at: new Date().toISOString(),
+      };
+
+      try {
+        await setDoc(doc(db, PERFILES_COLLECTION, userId), profileDoc);
+      } catch (writeErr) {
+        handleFirestoreError(writeErr, OperationType.CREATE, `${PERFILES_COLLECTION}/${userId}`);
+      }
+
+      onNotify(
+        'success',
+        createdWithPassword
+          ? `Usuario "${cleanName}" (${cleanEmail}) creado en Firebase Auth y Firestore con rol ${
+              rol === 'editor' ? 'Editor' : 'Solo Lectura'
+            }.`
+          : `Usuario "${cleanName}" (${cleanEmail}) autorizado con rol ${
+              rol === 'editor' ? 'Editor' : 'Solo Lectura'
+            }. Ya puede ingresar con el botón "Ingresar con Google".`
+      );
 
       setNombre('');
       setEmail('');
       setPassword('');
       setRol('editor');
-      await loadUsers();
     } catch (err: unknown) {
-      const raw = err instanceof Error ? err.message : 'No se pudo crear el usuario.';
-      if (raw.toLowerCase().includes('already registered')) {
-        onNotify('error', 'Este correo electrónico ya está registrado en Supabase Auth.');
-      } else {
-        onNotify('error', `Error creando usuario: ${raw}`);
-      }
+      const msg = err instanceof Error ? err.message : 'No se pudo registrar el usuario.';
+      onNotify('error', msg);
     } finally {
       setCreating(false);
     }
@@ -191,19 +226,7 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
     setUpdatingId(user.id);
 
     try {
-      if (isSupabaseConfigured && supabase) {
-        const { error } = await supabase
-          .from(PERFILES_TABLE)
-          .update({ rol: nextRole })
-          .eq('id', user.id);
-        if (error) throw error;
-      } else {
-        const updated = users.map((u) => (u.id === user.id ? { ...u, rol: nextRole } : u));
-        setUsers(updated);
-        localStorage.setItem(PREVIEW_USERS_STORAGE_KEY, JSON.stringify(updated));
-      }
-
-      setUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, rol: nextRole } : u)));
+      await updateDoc(doc(db, PERFILES_COLLECTION, user.id), { rol: nextRole });
       onNotify(
         'success',
         `Rol de ${user.nombre || user.email} actualizado a ${
@@ -211,8 +234,7 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
         }.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al actualizar el rol.';
-      onNotify('error', msg);
+      handleFirestoreError(err, OperationType.UPDATE, `${PERFILES_COLLECTION}/${user.id}`);
     } finally {
       setUpdatingId(null);
     }
@@ -223,21 +245,11 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
     setUpdatingId(user.id);
 
     try {
-      if (isSupabaseConfigured && supabase) {
-        const { error } = await supabase.from(PERFILES_TABLE).delete().eq('id', user.id);
-        if (error) throw error;
-      } else {
-        const updated = users.filter((u) => u.id !== user.id);
-        setUsers(updated);
-        localStorage.setItem(PREVIEW_USERS_STORAGE_KEY, JSON.stringify(updated));
-      }
-
-      setUsers((prev) => prev.filter((u) => u.id !== user.id));
+      await deleteDoc(doc(db, PERFILES_COLLECTION, user.id));
       setConfirmDeleteId(null);
-      onNotify('success', `Acceso de "${user.nombre || user.email}" eliminado de perfiles.`);
+      onNotify('success', `Acceso de "${user.nombre || user.email}" eliminado de Firestore.`);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al eliminar usuario.';
-      onNotify('error', msg);
+      handleFirestoreError(err, OperationType.DELETE, `${PERFILES_COLLECTION}/${user.id}`);
     } finally {
       setUpdatingId(null);
     }
@@ -249,25 +261,335 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
     return 'Solo Lectura';
   };
 
+  const stripUndefinedDeep = <T,>(value: T): T => {
+    if (Array.isArray(value)) {
+      return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+    }
+    if (value && typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v !== undefined) {
+          out[k] = stripUndefinedDeep(v);
+        }
+      }
+      return out as T;
+    }
+    return value;
+  };
+
+  const handleDownloadFullBackup = async () => {
+    setExportingBackup(true);
+    try {
+      const [actasSnap, usersSnap] = await Promise.all([
+        getDocs(collection(db, ACTAS_COLLECTION)).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, ACTAS_COLLECTION);
+          throw err;
+        }),
+        getDocs(collection(db, PERFILES_COLLECTION)).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, PERFILES_COLLECTION);
+          throw err;
+        }),
+      ]);
+
+      const actasRaw: ActaDevolucion[] = actasSnap.docs.map((d) => ({
+        ...(d.data() as ActaDevolucion),
+        id: d.id,
+      }));
+
+      // Incluir todos los adjuntos (Base64 de fotos y PDFs) desde la subcolección de cada acta
+      const actasData = await Promise.all(
+        actasRaw.map(async (actaItem) => {
+          if (!actaItem.id) return actaItem;
+          const adjuntos = await fetchActaAdjuntos(actaItem.id).catch(() => [] as ActaAdjuntoDoc[]);
+          const byId = new Map(adjuntos.map((adj) => [adj.id, adj.dataUrl]));
+          return {
+            ...actaItem,
+            fotos: (actaItem.fotos || []).map((f) => ({
+              ...f,
+              url: f.url || byId.get(f.id) || '',
+            })),
+            pdfs: (actaItem.pdfs || []).map((p) => ({
+              ...p,
+              url: p.url || byId.get(p.id) || '',
+            })),
+            adjuntos,
+          };
+        })
+      );
+
+      const usersData: UserProfile[] = usersSnap.docs.map((d) => ({
+        ...(d.data() as Omit<UserProfile, 'id'>),
+        id: d.id,
+      }));
+
+      const backupPayload = {
+        version: 2,
+        sistema: 'SEPCON - Actas de Devolución de Materiales',
+        projectId: 'actas-devolucion-materiales',
+        exportedAt: new Date().toISOString(),
+        exportedBy: auth.currentUser?.email || '',
+        totals: {
+          actas: actasData.length,
+          usuarios: usersData.length,
+        },
+        actas: actasData,
+        usuarios: usersData,
+      };
+
+      const jsonText = JSON.stringify(backupPayload, null, 2);
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const todayIso = new Date().toISOString().slice(0, 10);
+
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = `Respaldo_Actas_SEPCON_${todayIso}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(blobUrl);
+
+      onNotify(
+        'success',
+        `Respaldo descargado: ${actasData.length} actas (con fotos, PDFs y enlaces incluidos) y ${usersData.length} usuarios.`
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo generar el respaldo JSON.';
+      onNotify('error', msg);
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as {
+        exportedAt?: string;
+        actas?: unknown;
+        usuarios?: unknown;
+      };
+
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('El archivo no tiene una estructura JSON válida.');
+      }
+
+      const rawActas = Array.isArray(parsed.actas) ? parsed.actas : [];
+      const rawUsuarios = Array.isArray(parsed.usuarios) ? parsed.usuarios : [];
+
+      if (rawActas.length === 0 && rawUsuarios.length === 0) {
+        throw new Error('El respaldo no contiene actas ni usuarios para restaurar.');
+      }
+
+      const validActas: Array<ActaDevolucion & { adjuntos?: ActaAdjuntoDoc[] }> = rawActas
+        .filter((item): item is ActaDevolucion & { adjuntos?: ActaAdjuntoDoc[] } => {
+          if (!item || typeof item !== 'object') return false;
+          const a = item as Partial<ActaDevolucion>;
+          return (
+            typeof a.numero_registro === 'string' &&
+            a.numero_registro.trim().length > 0 &&
+            Array.isArray(a.items) &&
+            typeof a.firmas === 'object' &&
+            a.firmas !== null
+          );
+        })
+        .map((a) => ({
+          ...a,
+          id: a.id && typeof a.id === 'string' ? a.id : crypto.randomUUID(),
+          cliente: typeof a.cliente === 'string' ? a.cliente : 'PLUSPETROL',
+          creado_por_id:
+            typeof a.creado_por_id === 'string' && a.creado_por_id
+              ? a.creado_por_id
+              : currentUserId || auth.currentUser?.uid || 'restore',
+          creado_por_email:
+            typeof a.creado_por_email === 'string'
+              ? a.creado_por_email
+              : auth.currentUser?.email || '',
+          eliminada: Boolean(a.eliminada),
+        }));
+
+      const validUsuarios: UserProfile[] = rawUsuarios
+        .filter((item): item is UserProfile => {
+          if (!item || typeof item !== 'object') return false;
+          const u = item as Partial<UserProfile>;
+          return (
+            typeof u.id === 'string' &&
+            u.id.trim().length > 0 &&
+            typeof u.email === 'string' &&
+            u.email.trim().length > 0 &&
+            (u.rol === 'admin' || u.rol === 'editor' || u.rol === 'lector')
+          );
+        })
+        .map((u) => ({
+          id: u.id.trim(),
+          nombre: typeof u.nombre === 'string' ? u.nombre : 'Usuario',
+          email: u.email.trim().toLowerCase(),
+          rol: u.rol,
+          created_at: u.created_at || new Date().toISOString(),
+        }));
+
+      if (validActas.length === 0 && validUsuarios.length === 0) {
+        throw new Error('Ningún registro del archivo cumple con el formato requerido.');
+      }
+
+      setPendingBackup({
+        fileName: file.name,
+        exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : undefined,
+        actas: validActas,
+        usuarios: validUsuarios,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Archivo de respaldo inválido.';
+      onNotify('error', msg);
+    }
+  };
+
+  const handleConfirmRestoreBackup = async () => {
+    if (!pendingBackup) return;
+    setRestoringBackup(true);
+
+    try {
+      const operations: Array<{
+        pathSegments: string[];
+        data: Record<string, unknown>;
+      }> = [];
+
+      for (const userItem of pendingBackup.usuarios) {
+        operations.push({
+          pathSegments: [PERFILES_COLLECTION, userItem.id],
+          data: stripUndefinedDeep(userItem) as unknown as Record<string, unknown>,
+        });
+      }
+
+      for (const rawActa of pendingBackup.actas as Array<
+        ActaDevolucion & { adjuntos?: ActaAdjuntoDoc[] }
+      >) {
+        const actaId = rawActa.id || crypto.randomUUID();
+        const { adjuntos: embeddedAdjuntos, ...actaWithoutAdjuntos } = rawActa;
+
+        // Extraer adjuntos Base64 hacia subcolección actas_devolucion/{actaId}/adjuntos
+        const adjuntoDocsMap = new Map<string, ActaAdjuntoDoc>();
+
+        if (Array.isArray(embeddedAdjuntos)) {
+          for (const adj of embeddedAdjuntos) {
+            if (adj && adj.id && adj.dataUrl) {
+              adjuntoDocsMap.set(adj.id, {
+                ...adj,
+                actaId,
+              });
+            }
+          }
+        }
+
+        for (const foto of actaWithoutAdjuntos.fotos || []) {
+          if (foto.id && foto.url && foto.url.startsWith('data:') && !adjuntoDocsMap.has(foto.id)) {
+            adjuntoDocsMap.set(foto.id, {
+              id: foto.id,
+              actaId,
+              kind: 'foto',
+              name: foto.name || 'evidencia.jpg',
+              size: foto.size || foto.url.length,
+              type: foto.type || 'image/jpeg',
+              dataUrl: foto.url,
+              uploadedAt: foto.uploadedAt || new Date().toISOString(),
+              creado_por_id: actaWithoutAdjuntos.creado_por_id || currentUserId || '',
+            });
+          }
+        }
+
+        for (const pdf of actaWithoutAdjuntos.pdfs || []) {
+          if (pdf.id && pdf.url && pdf.url.startsWith('data:') && !adjuntoDocsMap.has(pdf.id)) {
+            adjuntoDocsMap.set(pdf.id, {
+              id: pdf.id,
+              actaId,
+              kind: 'pdf',
+              name: pdf.name || 'documento.pdf',
+              size: pdf.size || pdf.url.length,
+              type: pdf.type || 'application/pdf',
+              dataUrl: pdf.url,
+              uploadedAt: pdf.uploadedAt || new Date().toISOString(),
+              creado_por_id: actaWithoutAdjuntos.creado_por_id || currentUserId || '',
+            });
+          }
+        }
+
+        const cleanedMedia = stripBase64FromMetadata(
+          actaWithoutAdjuntos.fotos || [],
+          actaWithoutAdjuntos.pdfs || []
+        );
+
+        operations.push({
+          pathSegments: [ACTAS_COLLECTION, actaId],
+          data: stripUndefinedDeep({
+            ...actaWithoutAdjuntos,
+            id: actaId,
+            fotos: cleanedMedia.fotos,
+            pdfs: cleanedMedia.pdfs,
+            updated_at: new Date().toISOString(),
+          }) as unknown as Record<string, unknown>,
+        });
+
+        for (const adjDoc of adjuntoDocsMap.values()) {
+          operations.push({
+            pathSegments: [ACTAS_COLLECTION, actaId, ADJUNTOS_SUBCOLLECTION, adjDoc.id],
+            data: stripUndefinedDeep(adjDoc) as unknown as Record<string, unknown>,
+          });
+        }
+      }
+
+      const CHUNK_SIZE = 350;
+      for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
+        const chunk = operations.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const op of chunk) {
+          const ref = doc(db, op.pathSegments[0], ...op.pathSegments.slice(1));
+          batch.set(ref, op.data, { merge: true });
+        }
+        await batch.commit().catch((err) => {
+          handleFirestoreError(err, OperationType.WRITE, ACTAS_COLLECTION);
+          throw err;
+        });
+      }
+
+      onNotify(
+        'success',
+        `Respaldo restaurado correctamente: ${pendingBackup.actas.length} actas (con sus adjuntos) y ${pendingBackup.usuarios.length} usuarios recuperados en Cloud Firestore.`
+      );
+      setPendingBackup(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error al restaurar respaldo.';
+      onNotify('error', msg);
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-5">
-      {/* Tarjeta de creación de usuarios */}
+      {/* Tarjeta de creación/autorización de usuarios */}
       <div className="bg-white border border-[#003366]/15 rounded-lg shadow-xs overflow-hidden">
         <div className="bg-[#003366] text-white px-5 py-3.5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <UserPlus className="w-4 h-4 text-[#EBF3FA]" />
             <div>
               <h2 className="text-sm font-bold uppercase tracking-wide">
-                Registrar Nuevo Usuario Autorizado
+                Autorizar o Crear Usuario en Firebase
               </h2>
               <p className="text-xs text-[#EBF3FA]/80">
-                Crea credenciales privadas en Supabase Auth sin cerrar tu sesión de administradora.
+                Registra cuentas autorizadas para ingreso con Google o con correo y contraseña en Cloud Firestore.
               </p>
             </div>
           </div>
         </div>
 
-        <form onSubmit={handleCreateUser} className="p-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+        <form
+          onSubmit={handleCreateUser}
+          className="p-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end"
+        >
           <div className="md:col-span-3 flex flex-col gap-1.5">
             <label htmlFor="new-user-name" className="text-xs font-bold text-[#003366]">
               Nombre Completo
@@ -285,7 +607,7 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
 
           <div className="md:col-span-3 flex flex-col gap-1.5">
             <label htmlFor="new-user-email" className="text-xs font-bold text-[#003366]">
-              Correo Electrónico
+              Correo Electrónico (Google / Empresa)
             </label>
             <input
               id="new-user-email"
@@ -293,24 +615,23 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="usuario@sepcon.net"
+              placeholder="usuario@gmail.com"
               className="px-3 py-2 text-xs border border-[#0066B3]/35 rounded-md focus:outline-none focus:border-[#003366]"
             />
           </div>
 
           <div className="md:col-span-2 flex flex-col gap-1.5">
             <label htmlFor="new-user-password" className="text-xs font-bold text-[#003366]">
-              Contraseña Inicial
+              Contraseña (Opcional Google)
             </label>
             <div className="relative">
               <input
                 id="new-user-password"
                 type={showPassword ? 'text' : 'password'}
-                required
                 minLength={6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Mín. 6 caracteres"
+                placeholder="Solo si usa correo"
                 className="w-full pl-3 pr-8 py-2 text-xs border border-[#0066B3]/35 rounded-md focus:outline-none focus:border-[#003366]"
               />
               <button
@@ -350,7 +671,7 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
               ) : (
                 <UserPlus className="w-3.5 h-3.5" />
               )}
-              {creating ? 'Creando...' : 'Crear Usuario'}
+              {creating ? 'Guardando...' : 'Agregar Usuario'}
             </button>
           </div>
         </form>
@@ -362,7 +683,7 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
           <div className="flex items-center gap-2">
             <Users className="w-4 h-4 text-[#003366]" />
             <h3 className="text-xs font-bold uppercase tracking-wide text-[#003366]">
-              Usuarios Registrados ({users.length})
+              Usuarios Registrados en Firestore ({users.length})
             </h3>
           </div>
 
@@ -387,7 +708,7 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
         {loading && users.length === 0 ? (
           <div className="p-8 flex items-center justify-center gap-2 text-xs text-slate-500">
             <Loader2 className="w-4 h-4 animate-spin text-[#0066B3]" />
-            <span>Cargando usuarios desde perfiles_usuarios...</span>
+            <span>Cargando usuarios desde Cloud Firestore...</span>
           </div>
         ) : users.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">
@@ -510,6 +831,108 @@ export function UsuariosRoles({ currentUserId, onNotify }: UsuariosRolesProps) {
             </table>
           </div>
         )}
+      </div>
+
+      {/* Sección Respaldo y Seguridad */}
+      <div className="bg-white border border-[#003366]/15 rounded-lg shadow-xs overflow-hidden">
+        <div className="bg-[#003366] text-white px-5 py-3.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <DatabaseBackup className="w-4 h-4 text-[#EBF3FA]" />
+            <div>
+              <h2 className="text-sm font-bold uppercase tracking-wide">
+                Respaldo y Seguridad
+              </h2>
+              <p className="text-xs text-[#EBF3FA]/80">
+                Exporta una copia perenne de todas las actas, enlaces a adjuntos y perfiles en JSON, o restaura un respaldo previo en Cloud Firestore.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="p-5 flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="text-xs text-slate-600 max-w-2xl">
+              El archivo JSON incluye las actas completas (activas y en papelera), sus URLs de imágenes y PDFs en la nube, enlaces externos y el padrón de usuarios autorizados.
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={exportingBackup || restoringBackup}
+                onClick={handleDownloadFullBackup}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-white bg-[#003366] hover:bg-[#004488] disabled:opacity-60 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {exportingBackup ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Download className="w-4 h-4" />
+                )}
+                {exportingBackup
+                  ? 'Exportando respaldo...'
+                  : 'Descargar Respaldo Completo (JSON)'}
+              </button>
+
+              <input
+                ref={backupInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleSelectBackupFile}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={restoringBackup || exportingBackup}
+                onClick={() => backupInputRef.current?.click()}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-[#003366] bg-[#EBF3FA] hover:bg-[#dceaf7] border border-[#0066B3]/35 disabled:opacity-60 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-4 h-4" />
+                Restaurar Respaldo
+              </button>
+            </div>
+          </div>
+
+          {pendingBackup && (
+            <div className="p-4 rounded-md border border-[#0066B3]/35 bg-[#EBF3FA]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-[#002244]">
+                <p className="font-bold">
+                  Archivo listo para restaurar: <span className="font-mono">{pendingBackup.fileName}</span>
+                </p>
+                <p className="mt-0.5 text-slate-700">
+                  Se restaurarán <strong>{pendingBackup.actas.length}</strong> actas y{' '}
+                  <strong>{pendingBackup.usuarios.length}</strong> usuarios en Cloud Firestore
+                  {pendingBackup.exportedAt
+                    ? ` (exportado el ${new Date(pendingBackup.exportedAt).toLocaleString('es-PE')})`
+                    : ''}
+                  . Los documentos existentes se actualizarán sin perder información.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={restoringBackup}
+                  onClick={handleConfirmRestoreBackup}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded cursor-pointer"
+                >
+                  {restoringBackup ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  {restoringBackup ? 'Restaurando...' : 'Confirmar Restauración'}
+                </button>
+                <button
+                  type="button"
+                  disabled={restoringBackup}
+                  onClick={() => setPendingBackup(null)}
+                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

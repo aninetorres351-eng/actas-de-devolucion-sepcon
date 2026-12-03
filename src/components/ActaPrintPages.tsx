@@ -4,6 +4,7 @@ import { PluspetrolLogo, SepconLogo } from './CorporateLogos';
 interface ActaPrintPagesProps {
   acta: ActaDevolucion;
   showOnScreen?: boolean;
+  forPdfCapture?: boolean;
 }
 
 const ITEMS_PER_PAGE = 10;
@@ -86,7 +87,11 @@ function PrintSignatureColumn({ title, sig }: { title: string; sig: SignatureDat
   );
 }
 
-export function ActaPrintPages({ acta, showOnScreen = false }: ActaPrintPagesProps) {
+export function ActaPrintPages({
+  acta,
+  showOnScreen = false,
+  forPdfCapture = false,
+}: ActaPrintPagesProps) {
   const pages = buildPaginatedPages(acta.items);
 
   return (
@@ -99,9 +104,11 @@ export function ActaPrintPages({ acta, showOnScreen = false }: ActaPrintPagesPro
           <section
             key={page.pageNumber}
             className={`print-page bg-white text-[#002244] ${
-              showOnScreen
-                ? 'border border-[#003366]/25 shadow-sm rounded-md p-4 min-w-[1060px] max-w-[1340px] mx-auto w-full'
-                : 'w-full'
+              forPdfCapture
+                ? 'p-4 w-[1120px]'
+                : showOnScreen
+                  ? 'border border-[#003366]/25 shadow-sm rounded-md p-4 min-w-[1060px] max-w-[1340px] mx-auto w-full'
+                  : 'w-full'
             }`}
           >
             {/* 1. ENCABEZADO SUPERIOR */}
@@ -334,12 +341,16 @@ export function ActaPrintPages({ acta, showOnScreen = false }: ActaPrintPagesPro
                     key={foto.id}
                     className="border-2 border-[#003366]/70 bg-white p-0.5 h-[96px] flex items-center justify-center overflow-hidden"
                   >
-                    <img
-                      src={foto.url}
-                      alt={foto.name}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
+                    {foto.url ? (
+                      <img
+                        src={foto.url}
+                        alt={foto.name}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <span className="text-[9px] text-slate-400">Cargando...</span>
+                    )}
                   </div>
                 ))}
               </div>
